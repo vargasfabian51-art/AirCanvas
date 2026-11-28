@@ -15,7 +15,9 @@ if not os.path.exists(MODELO):
 class Pintor:
     def __init__(self):
         # Creo mis estructuras de datos
-        self.puntos = deque(maxlen=3)
+        self.puntos = deque(maxlen=2)
+        self.revision = 0
+        self.revision_enviada = -1
         self.lock = threading.RLock()
         self.ultimo_frame = None
         self.fps = 0.0
@@ -34,6 +36,12 @@ class Pintor:
         self.contador = 0
         self.timestamp = 0
         self.base = np.full((480,640,3),255,np.uint8)
+        self.detector = None
+
+    # Creo el detector solamente cuando se activa la camara web
+    def iniciar_detector(self):
+        if self.detector is not None:
+            return
         self.detector = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(base_options=python.BaseOptions(model_asset_path=MODELO),running_mode=vision.RunningMode.VIDEO,num_hands=1))
 
     def terminar(self):
@@ -50,6 +58,7 @@ class Pintor:
             self.pila.pop()
             self.longitud_total -= self.trazos.pop()["longitud"]
             self.base.fill(255)
+            self.revision += 1
             for t in self.trazos:
                 for a,b in zip(t['puntos'],t['puntos'][1:]):
                     cv2.line(self.base,tuple(a),tuple(b),tuple(t['color']),t['grosor'],cv2.LINE_AA)
@@ -61,16 +70,18 @@ class Pintor:
         self.trazos.clear()
         self.pila.clear()
         self.base.fill(255)
+        self.revision += 1
         self.longitud_total = 0.0
 
-    def procesar(self, imagen, espejo=True):
+    def procesar(self, imagen, espejo=True, nube=False):
         # Trabajo con una imagen pequena para acelerar la deteccion
         inicio = time.perf_counter()
         if self.ultimo_frame is not None:
             frecuencia = 1 / max(inicio-self.ultimo_frame, 0.001)
             self.fps = frecuencia if not self.fps else .8*self.fps + .2*frecuencia
         self.ultimo_frame = inicio
-        entrada = cv2.resize(imagen,(320,240))
+        self.iniciar_detector()
+        entrada = cv2.resize(imagen,(256,192) if nube else (320,240), interpolation=cv2.INTER_AREA)
         if espejo:
             entrada = cv2.flip(entrada,1)
         imagen = cv2.resize(entrada,(640,480))
@@ -89,7 +100,7 @@ class Pintor:
             self.contador = 1
         else:
             self.contador += 1
-        if self.contador >= 2 and gesto in ('Dibujar','Borrar'):
+        if self.contador >= (1 if nube and gesto == 'Dibujar' else 2) and gesto in ('Dibujar','Borrar'):
             self.puntos.append((max(0,min(639,int(p[8][0]*640))),max(0,min(479,int(p[8][1]*480)))))
             punto = [int(sum(v[i] for v in self.puntos)/len(self.puntos)) for i in (0,1)]
             if self.actual is None:
@@ -103,7 +114,9 @@ class Pintor:
                 cv2.line(self.base,tuple(anterior),tuple(punto),tuple(t['color']),t['grosor'],cv2.LINE_AA)
             else:
                 cv2.circle(self.base,tuple(punto),max(1,t['grosor']//2),tuple(t['color']),-1)
-            t['puntos'].append(punto)
+            if not t['puntos'] or t['puntos'][-1] != punto:
+                t['puntos'].append(punto)
+                self.revision += 1
         elif self.contador == 2:
             if gesto=='Color': self.color=(self.color+1)%len(self.colores)
             elif gesto=='Grosor': self.grosor=(self.grosor+1)%len(self.grosores)
@@ -112,8 +125,8 @@ class Pintor:
         estado=f'{gesto} | Grosor: {self.grosores[self.grosor]} px | Trazos: {len(self.trazos)+int(self.actual is not None)} | Longitud: {longitud:.1f} px'
         cv2.rectangle(imagen,(0,0),(640,40),(20,25,45),-1)
         cv2.putText(imagen,gesto,(12,28),cv2.FONT_HERSHEY_SIMPLEX,.8,(255,255,255),2)
-        estado += f" | FPS recibidos: {self.fps:.1f} | CPU: {(time.perf_counter()-inicio)*1000:.0f} ms"
-        return imagen,self.base.copy(),estado
+        estado += f" | FPS recibidos: {self.fps:.1f} | Proceso: {(time.perf_counter()-inicio)*1000:.0f} ms"
+        return imagen,(self.base if nube else self.base.copy()),estado
 
     def guardar(self):
         carpeta=tempfile.mkdtemp()
@@ -149,9 +162,13 @@ if __name__=='__main__':
                 p.terminar()
                 p.estado_visual = 'Camara apagada'
                 return None, p.base.copy()
-            vista, lienzo, estado = p.procesar(imagen, espejo=False)
+            vista, lienzo, estado = p.procesar(imagen, espejo=False, nube=True)
             p.estado_visual = estado
-            return cv2.resize(vista,(480,360)), lienzo
+            salida = gr.skip()
+            if p.revision != p.revision_enviada:
+                salida = lienzo.copy()
+                p.revision_enviada = p.revision
+            return cv2.resize(vista,(320,240), interpolation=cv2.INTER_AREA), salida
         finally:
             p.lock.release()
     def limpiar(request: gr.Request):
@@ -172,7 +189,9 @@ if __name__=='__main__':
         with acceso:
             p=pintores.pop(request.session_hash,None)
         if p:
-            with p.lock: p.detector.close()
+            with p.lock:
+                if p.detector is not None:
+                    p.detector.close()
     # Diseno mi estudio de dibujo con tarjetas y controles visuales
     css = """
     .gradio-container {background:radial-gradient(ellipse at top left,#252044 0%,#101322 45%,#0b1020 100%) !important;max-width:1500px !important;color:#edf0ff !important; padding:24px !important;}
@@ -200,7 +219,7 @@ if __name__=='__main__':
     .gesture-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:9px;}
     .gesture {border:1px solid #37405b;border-radius:14px;padding:13px;background:#171e31;color:#f0f2ff;}
     .gesture span {font-size:25px;display:block;margin-bottom:5px;}
-    .gesture b {display:block;font-size:14px;}.gesture small {color:#aab6d0;font-size:12px;}
+     .gesture b {display:block;font-size:14px;color:#f0f2ff !important;} .gesture span {color:#b9a7ff !important;}.gesture small {color:#aab6d0;font-size:12px;}
     #actions button {border-radius:12px !important;min-height:48px;font-weight:700 !important;transition:filter .15s,transform .15s;}
     #actions button:hover {filter:brightness(1.15);transform:translateY(-2px);}
     #save-btn {background:linear-gradient(110deg,#7950e8,#a16bf4) !important;color:white !important;}
@@ -218,7 +237,7 @@ if __name__=='__main__':
     def tarjetas(estado):
         partes = estado.split(' | ')
         datos = dict(x.split(': ',1) for x in partes[1:] if ': ' in x)
-        items = [('Gesto',partes[0]),('Grosor',datos.get('Grosor','—')),('Trazos',datos.get('Trazos','—')),('Longitud',datos.get('Longitud','—')),('FPS',datos.get('FPS recibidos','—')),('CPU',datos.get('CPU','—'))]
+        items = [('Gesto',partes[0]),('Grosor',datos.get('Grosor','—')),('Trazos',datos.get('Trazos','—')),('Longitud',datos.get('Longitud','—')),('FPS',datos.get('FPS recibidos','—')),('Proceso',datos.get('Proceso','—'))]
         return '<div class="metric-grid">'+''.join('<div class="metric"><small>'+html.escape(k)+'</small><strong class="'+('live' if k in ('Gesto','FPS') else '')+'">'+html.escape(v)+'</strong></div>' for k,v in items)+'</div>'
     # Actualizo las tarjetas por separado, sin bloquear la transmision de video.
     def actualizar_metricas(request: gr.Request):
@@ -245,14 +264,14 @@ if __name__=='__main__':
         gr.HTML('<div class="section-title">Guía de gestos</div><div class="gesture-grid">'+''.join(f'<div class="gesture"><span>{icono}</span><b>{nombre}</b><small>{detalle}</small></div>' for icono,nombre,detalle in [('☝️','Dibujar','Dedo índice'),('✊','Cambiar color','Puño cerrado'),('✌️','Cambiar grosor','Dos dedos'),('✋','Borrar','Mano abierta'),('🤘','Deshacer','Índice y meñique'),('3','Pausar','Tres dedos (índice, medio y anular)')])+'</div>')
         gr.HTML('<div class="section-title">Rendimiento en vivo</div>')
         estado=gr.HTML(tarjetas('Cámara lista'),elem_id='metricas-web')
-        reloj=gr.Timer(1.0)
+        reloj=gr.Timer(2.0)
         gr.HTML('<div class="section-title">Herramientas</div>')
         with gr.Row(elem_id='actions'):
             d=gr.Button('↶ Deshacer'); l=gr.Button('✕ Limpiar'); g=gr.Button('↓ Guardar PNG',variant='primary',elem_id='save-btn'); e=gr.Button('⇩ Exportar JSON')
         with gr.Accordion('Archivos y exportaciones',open=True):
             with gr.Row(elem_id='files'):
                 png=gr.File(label='Dibujo PNG'); trazos=gr.File(label='Trazos JSON'); registros=gr.File(label='Registros JSON')
-        camara.stream(fn=video,inputs=camara,outputs=[vista, lienzo],stream_every=0.08,time_limit=600,queue=True,concurrency_limit=1,show_progress="hidden")
+        camara.stream(fn=video,inputs=camara,outputs=[vista, lienzo],stream_every=0.12,time_limit=600,queue=True,concurrency_limit=1,show_progress="hidden")
         reloj.tick(actualizar_metricas,outputs=estado,queue=False,show_progress="hidden")
         d.click(deshacer,outputs=lienzo,show_progress="hidden"); l.click(limpiar,outputs=lienzo,show_progress="hidden")
         g.click(guardar,outputs=png); e.click(exportar,outputs=[trazos,registros])
