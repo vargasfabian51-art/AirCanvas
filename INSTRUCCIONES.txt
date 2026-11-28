@@ -1,0 +1,11 @@
+AirCanvas V3 - Python 3.11
+Cierra la aplicacion anterior y copia los archivos de este ZIP a C:\AirCanvas.
+Conserva .venv y hand_landmarker.task. No necesitas reinstalar si ya funciona V2.
+En PowerShell, desde C:\AirCanvas:
+.\.venv\Scripts\python.exe app.py
+Abre http://localhost:7860/?__theme=dark
+Modo directo: .\.venv\Scripts\python.exe local.py
+FPS recibidos mide la frecuencia de procesamiento, no los FPS de la webcam.
+El intervalo de captura solicitado es 80 ms; la velocidad real depende del equipo y red.
+Para Hugging Face crea un Space Docker y sube app.py, local.py, requirements.txt y Dockerfile.
+No subas .venv. El modelo se descarga al iniciar. La version web no necesita TURN.
